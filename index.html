@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Interactive Cloth Simulation</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+
+        body {
+            background-color: #1a1a1a;
+            color: #eee;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            overflow: hidden;
+            height: 100vh;
+            width: 100vw;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+
+        canvas {
+            display: block;
+            background: radial-gradient(circle at center, #2a2a2a 0%, #111 100%);
+        }
+
+        #ui-layer {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            pointer-events: none;
+            background: rgba(0, 0, 0, 0.5);
+            padding: 15px;
+            border-radius: 8px;
+            backdrop-filter: blur(4px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+        }
+
+        h1 {
+            font-size: 16px;
+            margin-bottom: 8px;
+            color: #fff;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+        }
+
+        p {
+            font-size: 12px;
+            color: #ccc;
+            line-height: 1.5;
+            margin-bottom: 4px;
+        }
+
+        .highlight {
+            color: #4db8ff;
+            font-weight: bold;
+        }
+
+        .warning {
+            color: #ff4d4d;
+            font-weight: bold;
+        }
+
+        #controls {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            display: flex;
+            gap: 10px;
+            pointer-events: auto;
+        }
+
+        button {
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            color: white;
+            padding: 10px 20px;
+            border-radius: 20px;
+            cursor: pointer;
+            font-size: 14px;
+            transition: all 0.2s;
+        }
+
+        button:hover {
+            background: rgba(255, 255, 255, 0.2);
+            transform: translateY(-2px);
+        }
+
+        button:active {
+            transform: translateY(0);
+        }
+    </style>
+</head>
+<body>
+
+    <div id="ui-layer">
+        <h1>Cloth Physics</h1>
+        <p><span class="highlight">Left Click + Drag</span>: Pull cloth</p>
+        <p><span class="warning">Right Click + Drag</span>: Cut cloth</p>
+        <p>Pull hard to tear constraints.</p>
+    </div>
+
+    <div id="controls">
+        <button onclick="resetCloth()">Reset Cloth</button>
+        <button onclick="toggleWind()">Toggle Wind</button>
+    </div>
+
+    <canvas id="canvas"></canvas>
+
+<script>
+    // --- Configuration ---
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    
+    // Physics settings
+    const physics_accuracy = 4; // Iterations per frame (higher = stiffer/stable, lower = stretchy/fast)
+    const mouse_influence = 20; // How big is the grab radius
+    const mouse_cut = 10;       // Radius for cutting
+    const gravity = 1200;       // Gravity strength
+    const cloth_height = 40;    // Number of points vertical
+    const cloth_width = 60;     // Number of points horizontal
+    const start_y = 20;         // Starting Y position
+    const spacing = 12;         // Distance between points
+    const tear_distance = 60;   // Distance at which link breaks
+    const friction = 0.99;      // Air resistance
+    const bounce = 0.5;         // Floor bounce
+
+    // State
+    let points = [];
+    let constraints = []; // The sticks connecting points
+    let width, height;
+    let mouse = { x: 0, y: 0, px: 0, py: 0, down: false, button: 0 };
+    let wind = false;
+
+    // --- Classes ---
+
+    class Point {
+        constructor(x, y) {
+            this.x = x;
+            this.y = y;
+            this.px = x; // Previous x
+            this.py = y; // Previous y
+            this.vx = 0;
+            this.vy = 0;
+            this.pinned = false;
+        }
+
+        update(delta) {
+            if (this.pinned) return;
+
+            if (mouse.down) {
+                const dx = this.x - mouse.x;
+                const dy = this.y - mouse.y;
+                const dist = Math.sqrt(dx * dx + dy * dy);
+
+                // Mouse interaction (Left Click Drag)
+                if (mouse.button === 0 && dist < mouse_influence) {
+                    this.px = this.x - (mouse.x - mouse.px) * 1.8;
+                    this.py = this.y - (mouse.y - mouse.py) * 1.8;
+                }
+                // Mouse interaction (Right Click Cut) - Handled in main loop for efficiency,
+                // but we could add logic here if needed.
+            }
+
+            // Verlet Integration
+            // Velocity = (Current - Previous)
+            let vx = (this.x - this.px) * friction;
+            let vy = (this.y - this.py) * friction;
+
+            // Add wind randomly
+            if(wind) {
+                vx += (Math.random() * 20 - 5) * delta; 
+            }
+
+            this.px = this.x;
+            this.py = this.y;
+
+            this.x += vx;
+            this.y += vy;
+            this.y += gravity * delta * delta;
+        }
+
+        constrain() {
+            if (this.pinned) return;
+
+            // Floor collision
+            if (this.y > height - 1) {
+                this.y = height - 1;
+                // Simple bounce approximation
+                const vy = (this.y - this.py); 
+                this.py = this.y + vy * bounce; 
+            }
+            
+            // Wall collisions
+            if (this.x > width - 1) {
+                this.x = width - 1;
+                this.px = this.x + (this.x - this.px) * bounce;
+            } else if (this.x < 1) {
+                this.x = 1;
+                this.px = this.x + (this.x - this.px) * bounce;
+            }
+        }
+    }
+
+    class Constraint {
+        constructor(p1, p2) {
+            this.p1 = p1;
+            this.p2 = p2;
+            this.length = spacing;
+        }
+
+        resolve() {
+            const dx = this.p1.x - this.p2.x;
+            const dy = this.p1.y - this.p2.y;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+
+            if (dist < this.length) return; // Optional: Allow compression (rope style) vs rigid stick
+
+            // Tearing logic
+            if (dist > tear_distance) {
+                this.p1.removeConstraint(this);
+                return; 
+            }
+
+            const diff = (this.length - dist) / dist;
+
+            // Multiplier helps stability. 0.5 means each point moves half the required distance.
+            // If one is pinned, the other moves the full distance (handled by pinned check).
+            const px = dx * diff * 0.5;
+            const py = dy * diff * 0.5;
+
+            if (!this.p1.pinned) {
+                this.p1.x += px;
+                this.p1.y += py;
+            }
+            if (!this.p2.pinned) {
+                this.p2.x -= px;
+                this.p2.y -= py;
+            }
+        }
+
+        draw() {
+            ctx.moveTo(this.p1.x, this.p1.y);
+            ctx.lineTo(this.p2.x, this.p2.y);
+        }
+    }
+
+    // --- Setup & Main Loop ---
+
+    function resize() {
+        width = canvas.width = window.innerWidth;
+        height = canvas.height = window.innerHeight;
+    }
+
+    function init() {
+        points = [];
+        constraints = [];
+        
+        const startX = (width / 2) - (cloth_width * spacing) / 2;
+
+        // Create Grid
+        for (let y = 0; y < cloth_height; y++) {
+            for (let x = 0; x < cloth_width; x++) {
+                const p = new Point(startX + x * spacing, start_y + y * spacing);
+                
+                // Pin the top edge
+                if (y === 0) p.pinned = true;
+                
+                // Add point to array, attaching a method to remove constraints for tearing
+                p.constraints = [];
+                p.removeConstraint = function(c) {
+                    this.constraints = this.constraints.filter(con => con !== c);
+                };
+                
+                points.push(p);
+
+                // Add Constraints (Left neighbor and Top neighbor)
+                if (x > 0) {
+                    const c = new Constraint(points[points.length - 1], points[points.length - 2]);
+                    constraints.push(c);
+                    p.constraints.push(c);
+                }
+                if (y > 0) {
+                    const c = new Constraint(points[points.length - 1], points[points.length - 1 - cloth_width]);
+                    constraints.push(c);
+                    p.constraints.push(c);
+                }
+            }
+        }
+    }
+
+    function update() {
+        ctx.clearRect(0, 0, width, height);
+
+        // Calculate time step (fixed for stability, or based on frame time)
+        // Using a fixed small delta usually results in better stability for Verlet
+        const delta = 0.016; 
+
+        // Update Mouse Tracking
+        // We do this here to create smooth drag lines or cutting actions
+        if (mouse.down && mouse.button === 2) {
+            // Right click cut logic
+            constraints = constraints.filter(c => {
+                const mx = mouse.x;
+                const my = mouse.y;
+                // Distance from mouse to point 1
+                const d1 = Math.hypot(c.p1.x - mx, c.p1.y - my);
+                const d2 = Math.hypot(c.p2.x - mx, c.p2.y - my);
+                return d1 > mouse_cut && d2 > mouse_cut;
+            });
+        }
+
+        // 1. Update Points Physics
+        points.forEach(p => {
+            p.update(delta);
+        });
+
+        // 2. Resolve Constraints (Multiple passes for stiffness)
+        // If we only run this once, the cloth feels like rubber. 
+        // More iterations = stiffer cloth (silk/denim) vs jelly.
+        for (let i = 0; i < physics_accuracy; i++) {
+            
+            // Re-enforce boundaries every iteration for robustness
+            points.forEach(p => p.constrain());
+            
+            // Solve constraints
+            // We iterate backwards or create a removal queue to handle tearing safely
+            // But filtering 'constraints' array is expensive every frame.
+            // Optimized approach: Check if valid inside resolve, or just mark broken.
+            // For this demo, simple array iteration is fine for < 5000 constraints.
+            
+            // Using a standard loop allows us to splice if needed, though
+            // checking isValid flag is faster.
+            for (let j = constraints.length - 1; j >= 0; j--) {
+                const c = constraints[j];
+                const dx = c.p1.x - c.p2.x;
+                const dy = c.p1.y - c.p2.y;
+                const dist = Math.sqrt(dx * dx + dy * dy);
+
+                if (dist > tear_distance) {
+                    constraints.splice(j, 1);
+                } else {
+                    // Inline constraint resolution for performance
+                    const diff = (spacing - dist) / dist;
+                    const scalar = diff * 0.5;
+                    const ox = dx * scalar;
+                    const oy = dy * scalar;
+                    
+                    if (!c.p1.pinned) {
+                        c.p1.x += ox;
+                        c.p1.y += oy;
+                    }
+                    if (!c.p2.pinned) {
+                        c.p2.x -= ox;
+                        c.p2.y -= oy;
+                    }
+                }
+            }
+        }
+
+        // 3. Draw
+        ctx.beginPath();
+        ctx.strokeStyle = "rgba(200, 200, 200, 0.6)";
+        ctx.lineWidth = 1;
+        
+        const l = constraints.length;
+        for (let i = 0; i < l; i++) {
+            constraints[i].draw();
+        }
+        ctx.stroke();
+
+        // Optional: Draw Pins
+        ctx.fillStyle = "#ff4d4d";
+        for (let i = 0; i < cloth_width; i++) {
+            const p = points[i]; // Top row
+            if(p.pinned) {
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, 2, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+
+        // Update mouse prev position for drag velocity
+        mouse.px = mouse.x;
+        mouse.py = mouse.y;
+
+        requestAnimationFrame(update);
+    }
+
+    // --- Inputs ---
+
+    function setMouse(e) {
+        const rect = canvas.getBoundingClientRect();
+        mouse.x = e.clientX - rect.left;
+        mouse.y = e.clientY - rect.top;
+    }
+
+    canvas.addEventListener('mousedown', e => {
+        mouse.button = e.button;
+        mouse.down = true;
+        setMouse(e);
+    });
+
+    canvas.addEventListener('mousemove', setMouse);
+
+    canvas.addEventListener('mouseup', () => mouse.down = false);
+    
+    // Prevent context menu on right click
+    canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+    // Touch support
+    canvas.addEventListener('touchstart', e => {
+        e.preventDefault(); // Stop scrolling
+        mouse.button = 0; // Treat as left click
+        mouse.down = true;
+        const rect = canvas.getBoundingClientRect();
+        mouse.x = e.touches[0].clientX - rect.left;
+        mouse.y = e.touches[0].clientY - rect.top;
+        mouse.px = mouse.x;
+        mouse.py = mouse.y;
+    });
+
+    canvas.addEventListener('touchmove', e => {
+        e.preventDefault();
+        const rect = canvas.getBoundingClientRect();
+        mouse.x = e.touches[0].clientX - rect.left;
+        mouse.y = e.touches[0].clientY - rect.top;
+    });
+
+    canvas.addEventListener('touchend', () => mouse.down = false);
+
+    window.addEventListener('resize', () => {
+        resize();
+        init(); // Re-init to fit screen nicely
+    });
+
+    // Helper functions
+    window.resetCloth = function() {
+        init();
+    };
+
+    window.toggleWind = function() {
+        wind = !wind;
+    };
+
+    // Start
+    resize();
+    init();
+    update();
+
+</script>
+</body>
+</html>
